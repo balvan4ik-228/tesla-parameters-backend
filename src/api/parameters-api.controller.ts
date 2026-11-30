@@ -1,108 +1,133 @@
 import {
-  BadRequestException,
-  Body,
   Controller,
   Get,
-  Param,
-  ParseIntPipe,
   Post,
+  Put,
+  Delete,
+  Param,
   Query,
-  UploadedFiles,
+  Body,
+  UseGuards,
+  Req,
   UseInterceptors,
-  UsePipes,
-  ValidationPipe,
+  UploadedFiles,
+  ParseIntPipe,
+  BadRequestException,
 } from '@nestjs/common';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
-import { CURRENT_DRIVER_ID } from '../tesla_parameters/current-driver';
-import {
-  AddToTripDto,
-  CreateParameterDto,
-  ListParametersDto,
-} from './dto/parameters.dto';
-import { MinioUploadService, UploadedFile } from '../tesla_parameters/minio-upload.service';
+import { memoryStorage } from 'multer';
+import { ApiTags, ApiOperation, ApiResponse, ApiCookieAuth, ApiConsumes, ApiBody } from '@nestjs/swagger';
 import { ParametersApiService } from './parameters-api.service';
-import { TripsApiService } from './trips-api.service';
+import { PublishParameterDto } from './dto/parameters.dto';
+import { SessionGuard } from '../auth/guards/session.guard';
+import { OptionalSessionGuard } from '../auth/guards/optional-session.guard';
 
-// Услуга предметной области — параметр потребления Tesla Model S.
-// Все адреса начинаются с /api, методы соответствуют REST.
+@ApiTags('Параметры (Услуги)')
 @Controller('api/parameters')
-// Поля, которых нет в DTO, отбрасываются с ошибкой: системные поля
-// (идентификатор, статус, создатель, даты) с клиента принять нельзя.
-@UsePipes(
-  new ValidationPipe({
-    whitelist: true,
-    forbidNonWhitelisted: true,
-    transform: true,
-  }),
-)
 export class ParametersApiController {
-  constructor(
-    private readonly parametersService: ParametersApiService,
-    private readonly tripsService: TripsApiService,
-    private readonly uploads: MinioUploadService,
-  ) {}
+  constructor(private readonly parametersService: ParametersApiService) {}
 
-  // 1. GET /api/parameters — список с фильтрацией.
-  // Вместе со списком возвращается черновик текущего водителя.
   @Get()
-  list(@Query() filters: ListParametersDto) {
-    return this.parametersService.list(filters, CURRENT_DRIVER_ID);
+  @UseGuards(OptionalSessionGuard)
+  @ApiOperation({ summary: 'Список опубликованных параметров с фильтрацией по силе тока' })
+  async getAll(
+    @Query('minCurrent') minCurrent: string,
+    @Req() req: any,
+  ) {
+    const currentUserId = req.user?.driverId || null;
+    const minVal = minCurrent ? Number(minCurrent) : undefined;
+    return this.parametersService.findAll(minVal, currentUserId);
   }
 
-  // 2. GET /api/parameters/:id — одна услуга
-  @Get(':id')
-  findOne(@Param('id', ParseIntPipe) id: number) {
-    return this.parametersService.findOne(id);
+  @Get('feed')
+  @UseGuards(OptionalSessionGuard)
+  @ApiOperation({ summary: 'Лента: первая, по ID или следующая карточка' })
+  async getFeed(
+    @Query('id') id: string,
+    @Query('next') next: string,
+    @Req() req: any,
+  ) {
+    const currentUserId = req.user?.driverId || null;
+    const paramId = id ? Number(id) : undefined;
+    const isNext = next === 'true';
+    return this.parametersService.getFeed(paramId, isNext, currentUserId);
   }
 
-  // 3. POST /api/parameters — добавление услуги с изображением и видео.
-  // Тело запроса — multipart/form-data: поля плюс файлы image и video.
+  @Get('draft')
+  @UseGuards(SessionGuard)
+  @ApiCookieAuth('sessionId')
+  @ApiOperation({ summary: 'Получить текущий черновик пользователя' })
+  async getDraft(@Req() req: any) {
+    return this.parametersService.getDraft(req.user.driverId);
+  }
+
   @Post()
+  @UseGuards(SessionGuard)
+  @ApiCookieAuth('sessionId')
+  @ApiOperation({ summary: 'Создать черновик с загрузкой фото и видео в MinIO' })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        parameterName: { type: 'string', example: 'Поездка в Москву' },
+        image: { type: 'string', format: 'binary' },
+        video: { type: 'string', format: 'binary' },
+      },
+    },
+  })
   @UseInterceptors(
-    FileFieldsInterceptor([
-      { name: 'image', maxCount: 1 },
-      { name: 'video', maxCount: 1 },
-    ]),
+    FileFieldsInterceptor(
+      [
+        { name: 'image', maxCount: 1 },
+        { name: 'video', maxCount: 1 },
+      ],
+      { storage: memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } },
+    ),
   )
   async create(
-    @Body() dto: CreateParameterDto,
-    @UploadedFiles()
-    files: { image?: UploadedFile[]; video?: UploadedFile[] },
+    @Body('parameterName') parameterName: string,
+    @UploadedFiles() files: { image?: Express.Multer.File[]; video?: Express.Multer.File[] },
+    @Req() req: any,
   ) {
-    const image = files?.image?.[0];
-    const video = files?.video?.[0];
-    if (!image) {
-      throw new BadRequestException('Приложите изображение в поле image');
-    }
-    if (!video) {
-      throw new BadRequestException('Приложите короткое видео в поле video');
-    }
-
-    const imageKey = await this.uploads.uploadImage(image);
-    let videoKey: string;
-    try {
-      videoKey = await this.uploads.uploadVideo(video);
-    } catch (error) {
-      // Изображение уже загружено — убираем, чтобы не оставлять мусор в бакете
-      await this.uploads.remove(imageKey);
-      throw error;
-    }
-
-    return this.parametersService.create(
-      dto,
-      imageKey,
-      videoKey,
-      CURRENT_DRIVER_ID,
-    );
+    if (!parameterName) throw new BadRequestException('Parameter name is required');
+    return this.parametersService.create(req.user.driverId, parameterName, files);
   }
 
-  // 4. POST /api/parameters/:id/draft-trip — добавление услуги в заявку-черновик.
-  // Черновик создаётся сам при добавлении первой услуги.
-  @Post(':id/draft-trip')
-  addToDraft(
+  @Put(':id/publish')
+  @UseGuards(SessionGuard)
+  @ApiCookieAuth('sessionId')
+  @ApiOperation({ summary: 'Опубликовать черновик' })
+  async publish(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: AddToTripDto,
+    @Body() dto: PublishParameterDto,
+    @Req() req: any,
   ) {
-    return this.tripsService.addParameter(id, dto.hours, CURRENT_DRIVER_ID);
+    return this.parametersService.publish(req.user.driverId, id, dto);
+  }
+
+  @Delete(':id')
+  @UseGuards(SessionGuard)
+  @ApiCookieAuth('sessionId')
+  @ApiOperation({ summary: 'Мягкое удаление параметра (soft delete)' })
+  async delete(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+  ) {
+    await this.parametersService.softDelete(req.user.driverId, id);
+    return { status: 'deleted' };
+  }
+
+  @Post(':id/like')
+  @UseGuards(SessionGuard)
+  @ApiCookieAuth('sessionId')
+  @ApiOperation({ summary: 'Поставить (1) или снять (0) лайк' })
+  async like(
+    @Param('id', ParseIntPipe) id: number,
+    @Body('value') value: number,
+    @Req() req: any,
+  ) {
+    if (value !== 0 && value !== 1) throw new BadRequestException('Value must be 0 or 1');
+    return this.parametersService.toggleLike(req.user.driverId, id, value);
   }
 }

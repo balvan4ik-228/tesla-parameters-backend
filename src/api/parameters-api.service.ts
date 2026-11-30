@@ -1,118 +1,155 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import {
-  Between,
-  FindOptionsWhere,
-  LessThanOrEqual,
-  Like,
-  MoreThanOrEqual,
-  Repository,
-} from 'typeorm';
-import {
-  TeslaParameter,
-  TeslaParameterStatus,
-} from '../tesla_parameters/entities/tesla-parameter.entity';
-import { Trip, TripStatus } from '../tesla_parameters/entities/trip.entity';
-import { TripParameter } from '../tesla_parameters/entities/trip-parameter.entity';
-import { CreateParameterDto, ListParametersDto } from './dto/parameters.dto';
-import { ParameterView, toParameterView } from './views';
+import { Repository } from 'typeorm';
+import { TeslaParameter, TeslaParameterStatus } from '../tesla_parameters/entities/tesla-parameter.entity';
+import { TeslaParameterLike } from '../tesla_parameters/entities/tesla-parameter-like.entity';
+import { MinioUploadService } from '../tesla_parameters/minio-upload.service';
+import { PublishParameterDto } from './dto/parameters.dto';
 
 @Injectable()
 export class ParametersApiService {
   constructor(
     @InjectRepository(TeslaParameter)
-    private readonly parameters: Repository<TeslaParameter>,
-    @InjectRepository(Trip)
-    private readonly trips: Repository<Trip>,
-    @InjectRepository(TripParameter)
-    private readonly tripParameters: Repository<TripParameter>,
+    private readonly parameterRepo: Repository<TeslaParameter>,
+    @InjectRepository(TeslaParameterLike)
+    private readonly likeRepo: Repository<TeslaParameterLike>,
+    private readonly minioService: MinioUploadService,
   ) {}
 
-  // Фильтр по потребляемой силе тока. Обе границы, одна или ни одной.
-  private currentFilter(
-    min?: number,
-    max?: number,
-  ): Record<string, unknown> {
-    if (min !== undefined && max !== undefined) {
-      return { currentA: Between(min, max) };
+  async findAll(minCurrent: number | undefined, currentUserId: number | null) {
+    const query = this.parameterRepo.createQueryBuilder('param')
+      .where('param.status = :status', { status: TeslaParameterStatus.Published });
+
+    if (minCurrent !== undefined) {
+      query.andWhere('param.currentA >= :minCurrent', { minCurrent });
     }
-    if (min !== undefined) {
-      return { currentA: MoreThanOrEqual(min) };
-    }
-    if (max !== undefined) {
-      return { currentA: LessThanOrEqual(max) };
-    }
-    return {};
+
+    const params = await query.getMany();
+
+    return params.map(p => ({
+      ...p,
+      isOwner: currentUserId ? p.creatorId === currentUserId : false,
+    }));
   }
 
-  // Список услуг с фильтрацией на бэкенде.
-  // Вместе со списком отдаётся черновик текущего водителя: его идентификатор
-  // и количество услуг в нём — это данные для иконки корзины.
-  async list(
-    filters: ListParametersDto,
-    driverId: number,
-  ): Promise<{
-    parameters: ParameterView[];
-    draftTripId: number | null;
-    draftParametersCount: number;
-  }> {
-    const where: Record<string, unknown> = {
-      status: TeslaParameterStatus.Published,
-      ...this.currentFilter(filters.minCurrent, filters.maxCurrent),
-    };
-    if (filters.name) {
-      where.parameterName = Like(`%${filters.name}%`);
+  async getFeed(id: number | undefined, next: boolean, currentUserId: number | null) {
+    let param: TeslaParameter | null = null;
+
+    if (id && next) {
+      param = await this.parameterRepo.createQueryBuilder('param')
+        .where('param.status = :status', { status: TeslaParameterStatus.Published })
+        .andWhere('param.id > :id', { id })
+        .orderBy('param.id', 'ASC')
+        .getOne();
+
+      if (!param) {
+        param = await this.parameterRepo.findOne({
+          where: { status: TeslaParameterStatus.Published },
+          order: { id: 'ASC' }
+        });
+      }
+    } else if (id) {
+      param = await this.parameterRepo.findOne({
+        where: { id, status: TeslaParameterStatus.Published }
+      });
+    } else {
+      param = await this.parameterRepo.findOne({
+        where: { status: TeslaParameterStatus.Published },
+        order: { id: 'ASC' }
+      });
     }
 
-    const rows = await this.parameters.find({
-      where: where as FindOptionsWhere<TeslaParameter>,
-      order: { id: 'ASC' },
+    if (!param) throw new NotFoundException('No published parameters found');
+
+    let isLiked = false;
+    if (currentUserId) {
+      const like = await this.likeRepo.findOne({
+        where: { teslaParameter: { id: param.id }, driver: { id: currentUserId } },
+      });
+      isLiked = !!like;
+    }
+
+    return { ...param, isLiked };
+  }
+
+  async getDraft(driverId: number) {
+    const draft = await this.parameterRepo.findOne({
+      where: { creatorId: driverId, status: TeslaParameterStatus.Draft },
     });
+    if (!draft) throw new NotFoundException('Draft not found');
+    return draft;
+  }
 
-    const draft = await this.trips.findOne({
-      where: { creatorId: driverId, status: TripStatus.Draft },
+  async create(driverId: number, parameterName: string, files: any) {
+    const existingDraft = await this.parameterRepo.findOne({
+      where: { creatorId: driverId, status: TeslaParameterStatus.Draft },
     });
-
-    const draftParametersCount = draft
-      ? await this.tripParameters.count({ where: { tripId: draft.id } })
-      : 0;
-
-    return {
-      parameters: rows.map(toParameterView),
-      draftTripId: draft ? draft.id : null,
-      draftParametersCount,
-    };
-  }
-
-  // Одна услуга. Удалённые клиенту не отдаются.
-  async findOne(id: number): Promise<ParameterView> {
-    const row = await this.parameters.findOne({ where: { id } });
-    if (!row || row.status === TeslaParameterStatus.Deleted) {
-      throw new NotFoundException('Параметр потребления не найден');
+    if (existingDraft) {
+      throw new BadRequestException('Draft already exists');
     }
-    return toParameterView(row);
-  }
 
-  // Создание услуги. Статус, создатель и даты выставляются здесь,
-  // с клиента они не принимаются.
-  async create(
-    dto: CreateParameterDto,
-    imageKey: string,
-    videoKey: string,
-    creatorId: number,
-  ): Promise<ParameterView> {
-    const parameter = this.parameters.create({
-      parameterName: dto.parameterName,
-      shortDescription: dto.shortDescription ?? null,
-      currentA: dto.currentA,
-      powerW: dto.powerW,
+    let imageKey = '';
+    let videoKey = '';
+
+    if (files?.image?.[0]) {
+      imageKey = await this.minioService.uploadImage(files.image[0]);
+    }
+    if (files?.video?.[0]) {
+      videoKey = await this.minioService.uploadVideo(files.video[0]);
+    }
+
+    const newParam = this.parameterRepo.create({
+      parameterName,
+      status: TeslaParameterStatus.Draft,
+      creatorId: driverId,
       imageKey,
       videoKey,
-      status: TeslaParameterStatus.Published,
-      creatorId,
     });
 
-    const saved = await this.parameters.save(parameter);
-    return toParameterView(saved);
+    return this.parameterRepo.save(newParam);
+  }
+
+  async publish(driverId: number, id: number, dto: PublishParameterDto) {
+    const param = await this.parameterRepo.findOne({ where: { id } });
+    if (!param) throw new NotFoundException('Parameter not found');
+    if (param.creatorId !== driverId) throw new ForbiddenException('Not your parameter');
+    if (param.status !== TeslaParameterStatus.Draft) throw new BadRequestException('Can only publish drafts');
+
+    param.status = TeslaParameterStatus.Published;
+    param.shortDescription = dto.shortDescription;
+    param.currentA = dto.currentA;
+    param.powerW = dto.powerW;
+
+    return this.parameterRepo.save(param);
+  }
+
+  async softDelete(driverId: number, id: number) {
+    const param = await this.parameterRepo.findOne({ where: { id } });
+    if (!param) throw new NotFoundException('Parameter not found');
+    if (param.creatorId !== driverId) throw new ForbiddenException('Not your parameter');
+    if (param.status === TeslaParameterStatus.Deleted) throw new BadRequestException('Already deleted');
+
+    param.status = TeslaParameterStatus.Deleted;
+    await this.parameterRepo.save(param);
+  }
+
+  async toggleLike(driverId: number, parameterId: number, value: number) {
+    const param = await this.parameterRepo.findOne({
+      where: { id: parameterId, status: TeslaParameterStatus.Published }
+    });
+    if (!param) throw new NotFoundException('Parameter not found');
+
+    const existingLike = await this.likeRepo.findOne({
+      where: { teslaParameter: { id: parameterId }, driver: { id: driverId } },
+    });
+
+    if (value === 1 && !existingLike) {
+      await this.likeRepo.save(this.likeRepo.create({ teslaParameter: param, driver: { id: driverId } as any }));
+    } else if (value === 0 && existingLike) {
+      await this.likeRepo.remove(existingLike);
+    }
+
+    const likesCount = await this.likeRepo.count({ where: { teslaParameter: { id: parameterId } } });
+    return { ...param, likesCount, isLiked: value === 1 };
   }
 }

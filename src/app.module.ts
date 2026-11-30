@@ -3,6 +3,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { TeslaParametersModule } from './tesla_parameters/tesla_parameters.module';
 import { ApiModule } from './api/api.module';
+import { AuthModule } from './auth/auth.module';
 
 @Module({
   imports: [
@@ -18,13 +19,11 @@ import { ApiModule } from './api/api.module';
         password: config.get<string>('DB_PASSWORD'),
         database: config.get<string>('DB_DATABASE'),
         autoLoadEntities: true,
-        // Таблицы создаются отдельной командой: npm run migrate
         synchronize: false,
       }),
     }),
-    // Страницы лабораторных 1 и 2
     TeslaParametersModule,
-    // Веб-сервис лабораторной 3
+    AuthModule,
     ApiModule,
   ],
 })
